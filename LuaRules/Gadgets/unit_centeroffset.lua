@@ -13,7 +13,7 @@ function gadget:GetInfo()
       author    = "KingRaptor (L.J. Lim) and GoogleFrog",
       date      = "12.7.2012",
       license   = "Public Domain",
-      layer     = -1, -- Before unit_script (unit hitvolume changes should use GG.OverrideBaseColvol instead of Spring.SetUnitCollisionVolumeData).
+      layer     = 1, -- After unit_script so script.Create can set per-unit overrides first.
       enabled   = true
    }
 end
@@ -179,6 +179,10 @@ local function UpdateUnitGrow(unitID, data, growScale)
 end
 
 local function GetOrigColvolData(unitID, unitDefID)
+	-- On reload the current volume can already be a per-unit override.
+	if origColvolOverride[unitID] then
+		return origColvolOverride[unitID]
+	end
 	if not origColvolCache[unitDefID] then
 		local scaleX, scaleY, scaleZ, offsetX, offsetY, offsetZ,
 			volumeType, testType, primaryAxis = spGetUnitCollisionVolumeData(unitID)
@@ -187,8 +191,7 @@ local function GetOrigColvolData(unitID, unitDefID)
 			volumeType, testType, primaryAxis
 		}
 	end
-	local cache = origColvolOverride[unitID] or origColvolCache[unitDefID]
-	return cache
+	return origColvolCache[unitDefID]
 end
 
 local function GetUnitGrowth(unitID, unitDefID, buildProgress)
@@ -447,9 +450,12 @@ function gadget:Shutdown()
 	end
 end
 
+-- Unit scripts can call this during unit_script:Initialize on reload.
+-- Use it instead of setting the engine volume directly for per-unit changes.
+GG.OverrideBaseColvol = OverrideBaseColvol
+
 function gadget:Initialize()
 	GG.OverrideMidAndAimPos = OverrideMidAndAimPos
-	GG.OverrideBaseColvol = OverrideBaseColvol
 	GG.SetColvolScales = SetColvolScales
 	GG.GetColvolScales = GetColvolScales
 	GG.OffsetColVol = OffsetColVol
