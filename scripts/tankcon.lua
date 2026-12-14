@@ -15,12 +15,16 @@ local nanos = { piece 'nano1', piece 'nano2' }
 
 function script.StartBuilding(heading)
 	Signal (SIG_BUILD)
+	SetSignalMask (SIG_BUILD)
 	Turn (doors, x_axis, math.rad(-100), math.rad(200))
 	Move (nano, z_axis, 3, 12)
+	WaitForTurn (doors, x_axis)
+	WaitForMove (nano, z_axis)
 	Spring.SetUnitCOBValue(unitID, COB.INBUILDSTANCE, 1)
 end
 
 function script.StopBuilding()
+	Signal(SIG_BUILD)
 	Spring.SetUnitCOBValue(unitID, COB.INBUILDSTANCE, 0)
 	SetSignalMask (SIG_BUILD)
 	Sleep (5000)

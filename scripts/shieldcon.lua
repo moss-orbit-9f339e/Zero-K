@@ -99,8 +99,7 @@ local isBuilding = false
 function script.StartBuilding(heading, pitch)
 	Signal(SIG_BUILD)
 	SetSignalMask(SIG_BUILD)
-	SetUnitValue(COB.INBUILDSTANCE, 1)
-	isBuilding = false
+	isBuilding = true
 	
 	-- aim at target location
 	Turn(torso, y_axis, heading, math.rad(200) * PACE)
@@ -114,6 +113,10 @@ function script.StartBuilding(heading, pitch)
 	Turn(rightLeg.uppercalf, x_axis, math.rad(40), math.rad(40) * PACE)
 	Turn(rightLeg.foot, x_axis, math.rad(-40), math.rad(40) * PACE)
 	WaitForTurn(torso, y_axis)
+	WaitForTurn(torso, x_axis)
+	WaitForTurn(shield, x_axis)
+	WaitForMove(pelvis, y_axis)
+	SetUnitValue(COB.INBUILDSTANCE, 1)
 end
 
 function script.QueryWeapon(num)
@@ -124,6 +127,7 @@ function script.StopBuilding()
 	if not isBuilding then
 		return
 	end
+	Signal(SIG_BUILD)
 	isBuilding = false
 	SetUnitValue(COB.INBUILDSTANCE, 0)
 	
