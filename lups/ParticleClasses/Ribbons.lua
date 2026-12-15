@@ -112,12 +112,15 @@ local batchShader, firstLoc, vao, buffer
 local capacity = 0
 local ribbons, data = {}, {}
 local batching
+local uploadedFrame, uploadedCount
+local uploadedIDs = {}
 
 local function DeleteBatch()
 	if buffer then buffer:Delete() end
 	if vao then vao:Delete() end
 	if batchShader then gl.DeleteShader(batchShader) end
 	buffer, vao, batchShader, capacity = nil, nil, nil, 0
+	uploadedFrame, uploadedCount, batching = nil, nil, false
 end
 
 local function CreateBatch()
@@ -137,18 +140,19 @@ local function CreateBatch()
 			}
 
 			void main() {
-				int row = 3 * (first + gl_InstanceID);
-				int start = int(data[row]);
-				int quads = int(data[row+1]);
-				float width = data[row+2];
+				int row = 4 * (first + gl_InstanceID);
+				int start = int(data[row+3]);
+				int quads = int(data[start+4]);
+				float width = data[start+5];
 				// The same two triangles and UVs as the display list.
 				const int corner[6] = int[6](0, 1, 2, 0, 2, 3);
 				int c = corner[gl_VertexID % 6];
 				int point = gl_VertexID / 6 + (c < 2 ? 1 : 0);
 				float side = (c == 0 || c == 3) ? -1.0 : 1.0;
-				int pos = start + 4 + point * 3;
-				vec3 v = viewPoint(pos);
-				vec3 up = point == quads ? v - viewPoint(pos - 3) : viewPoint(pos + 3) - v;
+				int pos = start + 6 + point * 3;
+				vec3 v = viewPoint(point == quads ? row : pos);
+				vec3 up = point == quads ? v - viewPoint(pos - 3)
+				                          : viewPoint(point + 1 == quads ? row : pos + 3) - v;
 				v += normalize(cross(up, v)) * side * width;
 				gl_Position = gl_ProjectionMatrix * vec4(v, 1.0);
 				uv = vec2((side + 1.0) * 0.5, float(point) / float(quads));
@@ -172,20 +176,19 @@ local function CreateBatch()
 	if not vao then DeleteBatch() end
 end
 
--- Three floats per instance point at its color and packed xyz samples.
--- Offsets are zero based in the shader. Reuse the Lua array across draws.
-local function UploadBatch()
-	local interpolate = Spring.GetFrameTimeOffset() > 0
-	local n = 3 * #ribbons
+-- The buffer starts with one vec4 per visible ribbon: tip xyz and the
+-- offset of its color, dimensions and history. Only the tips interpolate.
+local function PackHistory(n)
 	for i = 1, #ribbons do
 		local fx = ribbons[i]
-		local k = 3 * i
-		data[k-2], data[k-1], data[k] = n, fx.quads0, fx.width
+		uploadedIDs[i] = fx.id
+		data[4*i] = n
 		local color = fx.color
 		local alpha = color[4] or 1
 		if fx.blendfactor < 1 then alpha = alpha * fx.blendfactor end
 		data[n+1], data[n+2], data[n+3], data[n+4] = color[1], color[2], color[3], alpha
-		n = n + 4
+		data[n+5], data[n+6] = fx.quads0, fx.width
+		n = n + 6
 		local history, size, j = fx.oldPos, fx.size, fx.posIdx
 		for _ = 1, fx.quads0 do
 			j = (j == size) and 1 or j + 1
@@ -193,8 +196,25 @@ local function UploadBatch()
 			data[n+1], data[n+2], data[n+3] = p[1], p[2], p[3]
 			n = n + 3
 		end
+	end
+	return n
+end
+
+local function UploadBatch()
+	-- LUPS updates histories and fade once per sim frame. Visibility and
+	-- order can change between draws, so check every row before reuse.
+	local refresh = uploadedFrame ~= thisGameFrame or uploadedCount ~= #ribbons
+	local interpolate = Spring.GetFrameTimeOffset() > 0
+	local n = 0
+	for i = 1, #ribbons do
+		local fx = ribbons[i]
+		if uploadedIDs[i] ~= fx.id then refresh = true end
 		data[n+1], data[n+2], data[n+3] = Tip(fx, interpolate)
-		n = n + 3
+		n = n + 4
+	end
+	if refresh then
+		n = PackHistory(n)
+		uploadedFrame, uploadedCount = thisGameFrame, #ribbons
 	end
 
 	-- Recoil allocates SSBOs in vec4s. Only pad the end of the whole pass.
@@ -202,6 +222,8 @@ local function UploadBatch()
 		n = n + 1
 		data[n] = 0
 	end
+	-- Offsets in the buffer must be exact single-precision integers.
+	if n > 16777216 then return false end
 	if n > capacity then
 		if buffer then buffer:Delete() end
 		buffer = gl.GetVBO(GL.SHADER_STORAGE_BUFFER, true)
@@ -218,7 +240,6 @@ local function DrawBatch()
 	local ok, uploaded = pcall(UploadBatch)
 	if not ok or not uploaded then
 		DeleteBatch()
-		batching = false
 		for i = 1, #ribbons do Ribbon.Draw(ribbons[i]) end
 		return
 	end
