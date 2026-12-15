@@ -88,13 +88,173 @@ end
 -----------------------------------------------------------------------------------------------------------------
 -----------------------------------------------------------------------------------------------------------------
 
+-- Both renderers replace the newest ring sample with the live tip.
+local function Tip(fx, interpolate)
+	if interpolate and fx.isvalid then
+		if fx.unit then
+			local x, y, z = spGetUnitPiecePosDir(fx.unit, fx.piecenum)
+			local ux, uy, uz = spGetUnitViewPosition(fx.unit, true)
+			local _, _, _, mx, my, mz = Spring.GetUnitPosition(fx.unit, true)
+			if z and uz and mz then
+				return x + (ux - mx), y + (uy - my), z + (uz - mz)
+			end
+			if z then return x, y, z end
+		elseif fx.projectile then
+			local x, y, z = spGetProjectilePosition(fx.projectile)
+			if z then return x, y, z end
+		end
+	end
+	local p = fx.oldPos[fx.posIdx]
+	return p[1], p[2], p[3]
+end
+
+local batchShader, firstLoc, vao, buffer
+local capacity = 0
+local ribbons, data = {}, {}
+local batching
+
+local function DeleteBatch()
+	if buffer then buffer:Delete() end
+	if vao then vao:Delete() end
+	if batchShader then gl.DeleteShader(batchShader) end
+	buffer, vao, batchShader, capacity = nil, nil, nil, 0
+end
+
+local function CreateBatch()
+	if GetLupsSetting("ribbonbatch", 1) == 0 or not (Platform.glHaveGL4 and gl.GetVBO and gl.GetVAO) then
+		return
+	end
+	batchShader = gl.CreateShader({
+		vertex = [[
+			#version 430 compatibility
+			layout(std430, binding = 4) readonly buffer Ribbons { float data[]; };
+			uniform int first;
+			out vec2 uv;
+			out vec4 color;
+
+			vec3 viewPoint(int i) {
+				return (gl_ModelViewMatrix * vec4(data[i], data[i+1], data[i+2], 1.0)).xyz;
+			}
+
+			void main() {
+				int row = 3 * (first + gl_InstanceID);
+				int start = int(data[row]);
+				int quads = int(data[row+1]);
+				float width = data[row+2];
+				// The same two triangles and UVs as the display list.
+				const int corner[6] = int[6](0, 1, 2, 0, 2, 3);
+				int c = corner[gl_VertexID % 6];
+				int point = gl_VertexID / 6 + (c < 2 ? 1 : 0);
+				float side = (c == 0 || c == 3) ? -1.0 : 1.0;
+				int pos = start + 4 + point * 3;
+				vec3 v = viewPoint(pos);
+				vec3 up = point == quads ? v - viewPoint(pos - 3) : viewPoint(pos + 3) - v;
+				v += normalize(cross(up, v)) * side * width;
+				gl_Position = gl_ProjectionMatrix * vec4(v, 1.0);
+				uv = vec2((side + 1.0) * 0.5, float(point) / float(quads));
+				color = vec4(data[start], data[start+1], data[start+2], data[start+3]);
+			}
+		]],
+		fragment = [[
+			#version 430 compatibility
+			uniform sampler2D ribbonTex;
+			in vec2 uv;
+			in vec4 color;
+			void main() {
+				gl_FragColor = texture2D(ribbonTex, uv) * color;
+			}
+		]],
+		uniformInt = {ribbonTex = 0},
+	})
+	if not batchShader then return end
+	firstLoc = gl.GetUniformLocation(batchShader, "first")
+	vao = gl.GetVAO()
+	if not vao then DeleteBatch() end
+end
+
+-- Three floats per instance point at its color and packed xyz samples.
+-- Offsets are zero based in the shader. Reuse the Lua array across draws.
+local function UploadBatch()
+	local interpolate = Spring.GetFrameTimeOffset() > 0
+	local n = 3 * #ribbons
+	for i = 1, #ribbons do
+		local fx = ribbons[i]
+		local k = 3 * i
+		data[k-2], data[k-1], data[k] = n, fx.quads0, fx.width
+		local color = fx.color
+		local alpha = color[4] or 1
+		if fx.blendfactor < 1 then alpha = alpha * fx.blendfactor end
+		data[n+1], data[n+2], data[n+3], data[n+4] = color[1], color[2], color[3], alpha
+		n = n + 4
+		local history, size, j = fx.oldPos, fx.size, fx.posIdx
+		for _ = 1, fx.quads0 do
+			j = (j == size) and 1 or j + 1
+			local p = history[j]
+			data[n+1], data[n+2], data[n+3] = p[1], p[2], p[3]
+			n = n + 3
+		end
+		data[n+1], data[n+2], data[n+3] = Tip(fx, interpolate)
+		n = n + 3
+	end
+
+	-- Recoil allocates SSBOs in vec4s. Only pad the end of the whole pass.
+	while n % 4 ~= 0 do
+		n = n + 1
+		data[n] = 0
+	end
+	if n > capacity then
+		if buffer then buffer:Delete() end
+		buffer = gl.GetVBO(GL.SHADER_STORAGE_BUFFER, true)
+		if not buffer then return false end
+		capacity = math.max(n, capacity * 2)
+		buffer:Define(capacity / 4, 1)
+	end
+	if buffer:Upload(data, nil, 0, 1, n) ~= n * 4 then return false end
+	buffer:BindBufferRange(4)
+	return true
+end
+
+local function DrawBatch()
+	local ok, uploaded = pcall(UploadBatch)
+	if not ok or not uploaded then
+		DeleteBatch()
+		batching = false
+		for i = 1, #ribbons do Ribbon.Draw(ribbons[i]) end
+		return
+	end
+
+	glUseShader(batchShader)
+	-- Only combine adjacent ribbons. Keep the texture and blend order.
+	local first = 1
+	while first <= #ribbons do
+		local fx = ribbons[first]
+		local last = first
+		while last < #ribbons and ribbons[last+1].texture == fx.texture and ribbons[last+1].size == fx.size do
+			last = last + 1
+		end
+		glTexture(0, ":c:" .. fx.texture)
+		glUniformInt(firstLoc, first - 1)
+		vao:DrawArrays(GL.TRIANGLES, 6 * fx.quads0, 0, last - first + 1)
+		first = last + 1
+	end
+	buffer:UnbindBufferRange(4)
+end
+
 function Ribbon:BeginDraw()
+	if batchShader then
+		local _, _, paused = Spring.GetGameSpeed()
+		batching = not paused
+	end
 	glUseShader(RibbonShader)
 	glBlending(GL_SRC_ALPHA,GL_ONE)
 end
 
 
 function Ribbon:EndDraw()
+	if #ribbons > 0 then
+		DrawBatch()
+		for i = 1, #ribbons do ribbons[i] = nil end
+	end
 	glUseShader(0)
 	glBlending(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
 	glTexture(0,false)
@@ -105,6 +265,11 @@ end
 
 function Ribbon:Draw()
 	
+	if batching and self.worldspace then
+		ribbons[#ribbons + 1] = self
+		return
+	end
+
 	local quads0 = self.quads0
 	if self.texture ~= lastTexture then
 	glTexture(0,":c:"..self.texture)
@@ -133,34 +298,7 @@ function Ribbon:Draw()
 		glUniform( oldPosUniform[quads0] , (prev[1] + dir[1])/2, (prev[2] + dir[2])/2, (prev[3] + dir[3])/2 )
 		glUniform( oldPosUniform[quads0 + 1] , dir[1], dir[2], dir[3] )
 	else
-		--// insert interpolated current unit pos
-		if (self.isvalid) then
-			--local x,y,z = GetPiecePos(self.unit,self.piecenum)
-			local x,y,z
-			if Spring.GetFrameTimeOffset() > 0 then
-				if self.unit then
-					x,y,z = spGetUnitPiecePosDir(self.unit,self.piecenum)
-					local ux, uy, uz = Spring.GetUnitViewPosition(self.unit, true)
-					local _, _, _, mx, my, mz = Spring.GetUnitPosition(self.unit, true)
-					if z and uz and mz then
-						x = x + (ux - mx)
-						y = y + (uy - my)
-						z = z + (uz - mz)
-					end
-				elseif self.projectile then
-					x,y,z = spGetProjectilePosition(self.projectile)
-				end
-			end
-			if x and y and z then
-				glUniform( oldPosUniform[quads0+1] , x,y,z )
-			else
-				local dir = self.oldPos[j]
-				glUniform( oldPosUniform[quads0+1] , dir[1], dir[2], dir[3] )
-			end
-		else
-			local dir = self.oldPos[j]
-			glUniform( oldPosUniform[quads0+1] , dir[1], dir[2], dir[3] )
-		end
+		glUniform(oldPosUniform[quads0+1], Tip(self, Spring.GetFrameTimeOffset() > 0))
 	end
 
 
@@ -232,6 +370,8 @@ function Ribbon.Initialize()
 		return false
 	end
 
+	if not pcall(CreateBatch) then DeleteBatch() end
+
 	widthLoc = gl.GetUniformLocation(RibbonShader, 'width')
 	quadsLoc = gl.GetUniformLocation(RibbonShader, 'quads')
 
@@ -242,6 +382,7 @@ end
 
 
 function Ribbon.Finalize()
+	DeleteBatch()
 	if (gl.DeleteShader) then
 		gl.DeleteShader(RibbonShader)
 	end
