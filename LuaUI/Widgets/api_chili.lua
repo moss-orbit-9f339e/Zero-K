@@ -114,6 +114,9 @@ end
 --------------------------------------------------------------------------------
 
 function widget:DrawScreen()
+	if WG.PrepareChiliMinimap then
+		WG.PrepareChiliMinimap()
+	end
 	if (not screen0:IsEmpty()) then
 		gl.PushMatrix()
 		local vsx,vsy = gl.GetViewSizes()
@@ -291,6 +294,9 @@ end
 --------------------------------------------------------------------------------
 
 function widget:DrawScreen()
+	if WG.PrepareChiliMinimap then
+		WG.PrepareChiliMinimap()
+	end
 	gl.Color(1,1,1,1)
 	if (not screen0:IsEmpty()) then
 		gl.PushMatrix()

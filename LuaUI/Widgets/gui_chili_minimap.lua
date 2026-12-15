@@ -1071,6 +1071,50 @@ local function CleanUpFBO()
 	end
 end
 
+local lx, ly, lw, lh, last_window_x, last_window_y
+local preparedLow, preparedHigh
+
+local function DrawMiniMap()
+	gl.Clear(GL.COLOR_BUFFER_BIT,0,0,0,0)
+	glDrawMiniMap()
+end
+
+local function Hidden()
+	return options.disableMinimap.value or window.hidden or cs.name == "ov" or not widgetsWantVisibleMinimap
+end
+
+local function GetRect()
+	local cx,cy,cw,ch = Chili.unpack4(map_panel.clientArea)
+	if options.use_map_ratio.value == 'armap' then
+		return AdjustMapAspectRatioToWindow(cx,cy,cw,ch)
+	end
+	return cx,cy,cw,ch
+end
+
+local function GeometryChanged(cx,cy,cw,ch)
+	return lw ~= cw or lh ~= ch or lx ~= cx or ly ~= cy or last_window_x ~= window.x or last_window_y ~= window.y
+end
+
+-- ActiveFBO reads the current GL binding. Do this offscreen pass before
+-- Chili submits its lists. Keep the final blend in its original layer.
+local function PrepareMinimap()
+	if not (window and cs and fbo and fadeShader) or Hidden() or GeometryChanged(GetRect()) then
+		return
+	end
+	gl.PushAttrib(GL.ALL_ATTRIB_BITS)
+	gl.MatrixMode(GL.PROJECTION)
+	gl.PushMatrix()
+	gl.MatrixMode(GL.MODELVIEW)
+	gl.PushMatrix()
+	gl.ActiveFBO(fbo, DrawMiniMap)
+	gl.MatrixMode(GL.PROJECTION)
+	gl.PopMatrix()
+	gl.MatrixMode(GL.MODELVIEW)
+	gl.PopMatrix()
+	gl.PopAttrib()
+	preparedLow, preparedHigh = Spring.GetDrawFrame()
+end
+
 function widget:Initialize()
 	if (Spring.GetMiniMapDualScreen()) then
 		Spring.Echo("ChiliMinimap: auto disabled (DualScreen is enabled).")
@@ -1170,9 +1214,15 @@ function widget:Initialize()
 	end
 
 	gl.SlaveMiniMap(true)
+	if Spring.GetConfigInt("SimDrawThread", 0) == 1 and Spring.GetDrawFrame then
+		WG.PrepareChiliMinimap = PrepareMinimap
+	end
 end
 
 function widget:Shutdown()
+	if WG.PrepareChiliMinimap == PrepareMinimap then
+		WG.PrepareChiliMinimap = nil
+	end
 	--// reset engine default minimap rendering
 	gl.SlaveMiniMap(false)
 	Spring.SendCommands("minimap geo " .. Spring.GetConfigString("MiniMapGeometry"))
@@ -1191,15 +1241,9 @@ function widget:Shutdown()
 	WG.MinimapDraggingCamera = nil
 end
 
-local lx, ly, lw, lh, last_window_x, last_window_y
-
-local function DrawMiniMap()
-	gl.Clear(GL.COLOR_BUFFER_BIT,0,0,0,0)
-	glDrawMiniMap()
-end
-
 function widget:DrawScreen()
-	if (options.disableMinimap.value or window.hidden or cs.name == "ov" or not widgetsWantVisibleMinimap) then
+	if Hidden() then
+		preparedLow, preparedHigh = nil, nil
 		gl.ConfigMiniMap(0,0,0,0) --// a phantom map still clickable if this is not present.
 		lx = 0
 		ly = 0
@@ -1208,13 +1252,9 @@ function widget:DrawScreen()
 		return
 	end
 
-	local cx,cy,cw,ch = Chili.unpack4(map_panel.clientArea)
-
-	if (options.use_map_ratio.value == 'armap') then
-		cx,cy,cw,ch = AdjustMapAspectRatioToWindow(cx,cy,cw,ch)
-	end
-	
-	if (lw ~= cw or lh ~= ch or lx ~= cx or ly ~= cy or last_window_x ~= window.x or last_window_y ~= window.y) then
+	local cx,cy,cw,ch = GetRect()
+	if GeometryChanged(cx,cy,cw,ch) then
+		preparedLow, preparedHigh = nil, nil
 		lx = cx
 		ly = cy
 		lh = ch
@@ -1274,7 +1314,15 @@ function widget:DrawScreen()
 	gl.PushMatrix()
 
 	if fbo ~= nil and fadeShader ~= nil then
-		gl.ActiveFBO(fbo, DrawMiniMap)
+		local prepared = false
+		if preparedLow then
+			local low, high = Spring.GetDrawFrame()
+			prepared = low == preparedLow and high == preparedHigh
+			preparedLow, preparedHigh = nil, nil
+		end
+		if not prepared then
+			gl.ActiveFBO(fbo, DrawMiniMap)
+		end
 		gl.Blending(true)
 
 		-- gl.Color(1,1,1,alpha)
